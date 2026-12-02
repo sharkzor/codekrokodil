@@ -1,0 +1,25 @@
+services:
+  codekrokodil:
+    build: .
+    image: ${CK_IMAGE:-codekrokodil:local}
+    restart: unless-stopped
+    environment:
+      # Achter Nginx Proxy Manager (HTTPS): Secure-cookies aan en het echte client-IP uit X-Forwarded-For.
+      # Zonder HTTPS (alleen lokaal testen via http://): zet CK_COOKIE_SECURE=false.
+      CK_COOKIE_SECURE: ${CK_COOKIE_SECURE:-true}
+      CK_TRUST_PROXY: ${CK_TRUST_PROXY:-true}
+    ports:
+      # Standaard alleen op deze host. Gebruik CK_BIND=0.0.0.0 om op het LAN te luisteren.
+      - "${CK_BIND:-127.0.0.1}:${CK_PORT:-8070}:8000"
+    volumes:
+      - codekrokodil-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  codekrokodil-data:

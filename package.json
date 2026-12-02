@@ -1,0 +1,14 @@
+{
+  "name": "codekrokodil",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test tests/unit",
+    "test:e2e": "node tests/e2e/run.mjs"
+  },
+  "dependencies": { "skulpt": "1.2.0" },
+  "devDependencies": { "playwright-core": "^1.50.0" }
+}

@@ -1,0 +1,16 @@
+# Optioneel: sluit CodeKrokodil aan op het bestaande Docker-netwerk van Nginx Proxy Manager.
+# Er worden geen extra services toegevoegd. Zet CK_PROXY_NETWORK in .env; deploy/compose.sh laadt dit bestand dan mee.
+# In NPM: Proxy Host -> Forward Hostname/IP "codekrokodil", Forward Port 8000, Scheme http,
+# met SSL-certificaat en "Force SSL" aan.
+services:
+  codekrokodil:
+    networks:
+      default: {}
+      proxy:
+        aliases:
+          - codekrokodil
+
+networks:
+  proxy:
+    name: ${CK_PROXY_NETWORK:?zet CK_PROXY_NETWORK in .env}
+    external: true
