@@ -164,7 +164,7 @@ a.lesson-link:hover { border-color: var(--green); background: #fff; }
 .phase { font: inherit; font-weight: 800; background: #f6fcf6; border: 2px solid var(--line); border-bottom: none; border-radius: 12px 12px 0 0; padding: 0.5rem 0.8rem; cursor: pointer; color: var(--ink); }
 .phase[aria-selected="true"] { background: var(--green); color: #fff; border-color: var(--green); }
 .panel { padding: 1rem 0.2rem 0.2rem; }
-.panel[hidden] { display: none; }
+.panel[hidden], .field[hidden], .form [hidden] { display: none; }
 .lead { font-weight: 700; }
 .code-sample, .code-input, .console-out { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 0.95rem; line-height: 1.5; tab-size: 4; }
 .code-sample { background: var(--console-bg); color: var(--console-ink); padding: 0.9rem 1rem; border-radius: 14px; overflow-x: auto; margin: 0.6rem 0 1rem; white-space: pre; }

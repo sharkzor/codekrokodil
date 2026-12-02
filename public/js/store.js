@@ -107,8 +107,8 @@ export function clearGuest() {
   localStorage.removeItem(keyFor('gast'));
 }
 
-export async function authenticate(kind, { alias, password, shared }) {
-  const res = await api('POST', kind === 'register' ? '/api/register' : '/api/login', { alias, password, shared });
+export async function authenticate({ alias, password, shared }) {
+  const res = await api('POST', '/api/login', { alias, password, shared });
   state.user = res.user;
   loadLocal();
   mergeRemote(res);

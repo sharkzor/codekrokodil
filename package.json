@@ -6,9 +6,11 @@
   "engines": { "node": ">=24" },
   "scripts": {
     "start": "node server/index.js",
+    "dev:mail": "node server/devmail.js",
+    "mail:check": "node server/mailcheck.js",
     "test": "node --test tests/unit",
     "test:e2e": "node tests/e2e/run.mjs"
   },
-  "dependencies": { "skulpt": "1.2.0" },
+  "dependencies": { "nodemailer": "^10.6.2", "skulpt": "1.2.0" },
   "devDependencies": { "playwright-core": "^1.50.0" }
 }

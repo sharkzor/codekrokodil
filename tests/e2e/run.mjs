@@ -2,6 +2,7 @@
 import { chromium } from 'playwright-core';
 import { mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { randomBytes, scryptSync } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { createApp } from '../../server/app.js';
 import { LESSONS } from '../../public/js/content.js';
@@ -9,7 +10,10 @@ import { LESSONS } from '../../public/js/content.js';
 const base = join(process.cwd(), 'test-results');
 mkdirSync(base, { recursive: true });
 const dir = mkdtempSync(join(base, 'e2e-'));
-const app = createApp({ dbPath: join(dir, 'e2e.sqlite'), cookieSecure: false });
+// Lokale testmail: niets gaat naar buiten; de testbrowser opent de link uit de opgevangen mail.
+const PUBLIC = 'https://kroko.example.test';
+const outbox = [];
+const app = createApp({ dbPath: join(dir, 'e2e.sqlite'), cookieSecure: false, publicUrl: PUBLIC, mailer: { send: async (m) => outbox.push(m) } });
 await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
 const URL_ = `http://127.0.0.1:${app.server.address().port}`;
 
@@ -22,7 +26,8 @@ const results = [];
 function watch(page, label) {
   page.on('pageerror', (e) => problems.push(`${label} pageerror: ${e.message}`));
   page.on('console', (m) => {
-    if (m.type() === 'error') problems.push(`${label} console: ${m.text()}`);
+    // Bewust foute verzoeken (ongeldige link, fout wachtwoord) geven een 4xx-regel in de console.
+    if (m.type() === 'error' && !/status of 40[0-9]/.test(m.text())) problems.push(`${label} console: ${m.text()}`);
   });
 }
 async function newPage(ctx, label) {
@@ -244,15 +249,25 @@ await guestCtx.close();
 const ctxA = await browser.newContext({ viewport: { width: 1280, height: 900 }, acceptDownloads: true });
 const pageA = await newPage(ctxA, 'account');
 
-async function register(page, alias, pw, shared) {
+const mailLink = (mail) => mail.text.match(/https:\/\/kroko\.example\.test\/(#\/[^\s]+)/)[1];
+async function signupOnly(page, alias, pw) {
   await page.goto(`${URL_}/#/inloggen`);
   await page.click('#tab-register');
   await page.fill('#alias', alias);
-  await page.fill('#pw', pw);
-  const box = page.locator('#shared');
-  if ((await box.isChecked()) !== shared) await box.click();
+  await page.fill('#email', `ouder-${alias}@example.test`);
+  await page.fill('#email2', `ouder-${alias}@example.test`);
   await page.getByRole('button', { name: 'Account maken', exact: true }).last().click();
-  await page.waitForSelector('#account-nav a[href="#/account"]');
+  await page.waitForSelector('#mail-sent');
+  const mail = outbox.at(-1);
+  assert.equal(mail.to, `ouder-${alias}@example.test`);
+  await page.goto(`${URL_}/${mailLink(mail)}`);
+  await page.fill('#newpw', pw);
+  await page.getByRole('button', { name: 'Wachtwoord opslaan' }).click();
+  await page.waitForSelector('#confirm-done');
+}
+async function register(page, alias, pw, shared) {
+  await signupOnly(page, alias, pw);
+  await login(page, alias, pw, shared);
 }
 async function login(page, alias, pw, shared) {
   await page.goto(`${URL_}/#/inloggen`);
@@ -432,6 +447,121 @@ await step('hervatten: uitloggen (met wissen van het apparaat) en weer inloggen 
   await p.locator('#resume').click();
   await p.waitForSelector('.code-input');
   assert.match(await p.inputValue('.code-input'), /halverwege/);
+  await ctx.close();
+});
+
+// ---------- 3b. E-mail: verificatie, herstel, koppelen ----------
+await step('nieuw account: zonder bevestiging geen toegang, verkeerde e-mailherhaling wordt geweigerd', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const p = await newPage(ctx, 'verificatie');
+  await p.goto(`${URL_}/#/inloggen`);
+  await p.click('#tab-register');
+  await p.fill('#alias', 'wacht_kind');
+  await p.fill('#email', 'ouder@example.test');
+  await p.fill('#email2', 'andere@example.test');
+  await p.getByRole('button', { name: 'Account maken', exact: true }).last().click();
+  await p.waitForFunction(() => /niet hetzelfde/.test(document.querySelector('.form-error')?.textContent ?? ''));
+  await p.fill('#email2', 'ouder@example.test');
+  await p.getByRole('button', { name: 'Account maken', exact: true }).last().click();
+  await p.waitForSelector('#mail-sent');
+  await p.getByRole('link', { name: 'Naar inloggen' }).click();
+  await p.fill('#alias', 'wacht_kind');
+  await p.fill('#pw', 'geheim123');
+  await p.locator('form button[type=submit]').click();
+  await p.waitForFunction(() => /klopt niet/.test(document.querySelector('.form-error')?.textContent ?? ''));
+  assert.equal(await p.locator('#account-nav a[href="#/account"]').count(), 0);
+  await p.goto(`${URL_}/#/bevestigen/verzonnen`);
+  await p.fill('#newpw', 'geheim123');
+  await p.getByRole('button', { name: 'Wachtwoord opslaan' }).click();
+  await p.waitForFunction(() => /werkt niet/.test(document.querySelector('.form-error')?.textContent ?? ''));
+  const stored = JSON.stringify(app.db.prepare('SELECT * FROM tokens').all());
+  assert.ok(!stored.includes(mailLink(outbox.at(-1)).split('/').pop()), 'token staat gehasht in de database');
+  await ctx.close();
+});
+
+await step('opnieuw aanvragen: oude bevestigingslink vervalt, nieuwe werkt', async () => {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const p = await newPage(ctx, 'opnieuw');
+  const first = mailLink(outbox.at(-1));
+  await p.goto(`${URL_}/#/opnieuw`);
+  await p.fill('#alias', 'wacht_kind');
+  await p.fill('#email', 'ouder@example.test');
+  await p.getByRole('button', { name: /opnieuw sturen/ }).click();
+  await p.waitForSelector('#mail-sent');
+  await p.waitForFunction(() => true);
+  for (let i = 0; i < 50 && mailLink(outbox.at(-1)) === first; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.notEqual(mailLink(outbox.at(-1)), first);
+  await p.goto(`${URL_}/${first}`);
+  await p.fill('#newpw', 'geheim123');
+  await p.getByRole('button', { name: 'Wachtwoord opslaan' }).click();
+  await p.waitForFunction(() => /werkt niet/.test(document.querySelector('.form-error')?.textContent ?? ''));
+  await p.goto(`${URL_}/${mailLink(outbox.at(-1))}`);
+  await p.fill('#newpw', 'geheim123');
+  await p.getByRole('button', { name: 'Wachtwoord opslaan' }).click();
+  await p.waitForSelector('#confirm-done');
+  await login(p, 'wacht_kind', 'geheim123', false);
+  await ctx.close();
+});
+
+await step('wachtwoord vergeten: mail, nieuw wachtwoord, andere sessie ingetrokken, link eenmalig', async () => {
+  const ctxOld = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const old = await newPage(ctxOld, 'oude-sessie');
+  await register(old, 'vergeet_kind', 'oud-wachtwoord', false);
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const p = await newPage(ctx, 'herstel');
+  const before = outbox.length;
+  await p.goto(`${URL_}/#/inloggen`);
+  await p.getByRole('link', { name: 'Wachtwoord vergeten?' }).click();
+  await p.getByRole('heading', { name: 'Wachtwoord vergeten' }).waitFor();
+  await p.fill('#alias', 'vergeet_kind');
+  await p.fill('#email', 'ouder-vergeet_kind@example.test');
+  await p.getByRole('button', { name: /herstellink/ }).click();
+  await p.waitForSelector('#mail-sent');
+  for (let i = 0; i < 50 && outbox.length === before; i++) await new Promise((r) => setTimeout(r, 50));
+  const link = mailLink(outbox.at(-1));
+  assert.match(link, /^#\/herstel\//, JSON.stringify(outbox.slice(-2).map((m) => [m.to, m.subject])));
+  await p.goto(`${URL_}/${link}`);
+  await p.fill('#newpw', 'nieuw-wachtwoord');
+  await p.getByRole('button', { name: 'Wachtwoord opslaan' }).click();
+  await p.waitForSelector('#confirm-done');
+  await old.reload();
+  await old.waitForSelector('a[href="#/inloggen"]');
+  await p.reload();
+  await p.fill('#newpw', 'nog-eentje');
+  await p.getByRole('button', { name: 'Wachtwoord opslaan' }).click();
+  await p.waitForFunction(() => /werkt niet/.test(document.querySelector('.form-error')?.textContent ?? ''));
+  await login(p, 'vergeet_kind', 'nieuw-wachtwoord', false);
+  await ctxOld.close();
+  await ctx.close();
+});
+
+await step('bestaand account zonder e-mail: voortgang blijft, koppelen via bevestigingslink', async () => {
+  const salt = randomBytes(16);
+  const hash = `scrypt$${salt.toString('base64')}$${scryptSync('oud-wachtwoord', salt, 64, { N: 16384, r: 8, p: 1 }).toString('base64')}`;
+  const id = Number(app.db.prepare('INSERT INTO users (alias, password_hash, last_lesson, created_at) VALUES (?,?,?,?)').run('oude_kobi', hash, 'm1-print', 1).lastInsertRowid);
+  app.db.prepare('INSERT INTO progress VALUES (?,?,?,?)').run(id, 'm1-print', JSON.stringify({ code: 'print("oud werk")', passed: [], done: false }), 5);
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const p = await newPage(ctx, 'legacy');
+  await login(p, 'oude_kobi', 'oud-wachtwoord', false);
+  await p.goto(URL_);
+  await p.waitForSelector('#email-notice');
+  await openLesson(p, 'm1-print');
+  assert.match(await p.inputValue('.code-input'), /oud werk/);
+  await p.goto(`${URL_}/#/account`);
+  await p.fill('#linkemail', 'ouder-oud@example.test');
+  await p.fill('#linkpw', 'oud-wachtwoord');
+  await p.getByRole('button', { name: 'Stuur bevestigingsmail' }).click();
+  await p.waitForSelector('.form-success:not(:empty)');
+  const mail = outbox.at(-1);
+  assert.equal(mail.to, 'ouder-oud@example.test');
+  await p.goto(`${URL_}/${mailLink(mail)}`);
+  await p.getByRole('button', { name: /koppel dit e-mailadres/ }).click();
+  await p.waitForSelector('#confirm-done');
+  await p.goto(`${URL_}/#/account`);
+  assert.match(await p.textContent('#email-linked'), /o\*\*\*@example\.test/);
+  await p.goto(URL_);
+  await p.waitForSelector('.module');
+  assert.equal(await p.locator('#email-notice').count(), 0);
   await ctx.close();
 });
 

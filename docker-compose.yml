@@ -8,6 +8,17 @@ services:
       # Zonder HTTPS (alleen lokaal testen via http://): zet CK_COOKIE_SECURE=false.
       CK_COOKIE_SECURE: ${CK_COOKIE_SECURE:-true}
       CK_TRUST_PROXY: ${CK_TRUST_PROXY:-true}
+      # E-mail: niet-geheime instellingen uit .env. Gebruiker en wachtwoord komen uit deploy/smtp.env (env_file hieronder).
+      CK_PUBLIC_URL: ${CK_PUBLIC_URL:-}
+      CK_SMTP_HOST: ${CK_SMTP_HOST:-}
+      CK_SMTP_PORT: ${CK_SMTP_PORT:-}
+      CK_SMTP_SECURITY: ${CK_SMTP_SECURITY:-starttls}
+      CK_MAIL_FROM: ${CK_MAIL_FROM:-}
+    env_file:
+      # raw: het wachtwoord wordt letterlijk gelezen (geen $-interpolatie). Vereist Compose >= 2.30.
+      - path: ${CK_SMTP_ENV_FILE:-deploy/smtp.env}
+        required: false
+        format: raw
     ports:
       # Standaard alleen op deze host. Gebruik CK_BIND=0.0.0.0 om op het LAN te luisteren.
       - "${CK_BIND:-127.0.0.1}:${CK_PORT:-8070}:8000"

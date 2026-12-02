@@ -21,11 +21,14 @@ Een tweede serie lessen bouwt naar Snake op een rooster. De omgeving verzorgt te
 ### P1 · Als leerling wil ik na een pauze verder
 
 - Bij terugkomen op dezelfde browser blijven mijn concept en plek bewaard. Met een eigen account kan ik op een ander apparaat verder met mijn opgeslagen code.
-- Aanmelden vraagt geen echte naam of e-mailadres. Mijn voortgang wordt niet die van de volgende leerling die inlogt.
+- Aanmelden vraagt geen echte naam: de bijnaam is mijn identiteit in de lessen. Wel is een e-mailadres van een ouder of verzorger nodig; dat adres is geen toestemming en geen leerlingnaam. Mijn voortgang wordt niet die van de volgende leerling die inlogt.
+- Een nieuw account werkt pas nadat de ouder of verzorger via een eenmalige, verlopende mailink bevestigt én zelf het wachtwoord kiest. Een bevestigingsmail kan opnieuw worden aangevraagd; de oude link vervalt.
+- Als het wachtwoord kwijt is, herstelt de ouder het via een eenmalige link; alle sessies worden daarna ingetrokken. Reacties verraden niet of een bijnaam of adres bestaat; mailen is begrensd en links gebruiken een vaste publieke URL.
+- Een bestaand account (zonder e-mail) blijft met alle voortgang werken en kan het adres van een ouder koppelen vanuit een ingelogde sessie met wachtwoord plus mailbevestiging.
 
 ### P2 · Als ouder of beheerder wil ik een tweede route
 
 - Een ouder kan via een korte handleiding een oefening kopiëren en in een lokale Python-editor starten. De browserroute blijft de standaard. Lokale wijzigingen hoeven niet vanzelf terug naar de site.
-- De beheerder kan op Ubuntu de app achter een bestaande Nginx Proxy Manager draaien. Opnieuw aanmaken van de appcontainer wist niet de accounts, concepten of voortgang.
+- De beheerder kan op Ubuntu de app achter een bestaande Nginx Proxy Manager draaien, met vaste publieke URL en SMTP via TLS (geheimen in een apart, niet-gecommit bestand). Opnieuw aanmaken van de appcontainer wist niet de accounts, concepten of voortgang.
 
 **Niet in deze editie:** een vrije Python-hostingdienst, publiek gedeelde projecten, een leerlingvolgsysteem voor docenten of een certificaat dat programmeerbeheersing claimt.

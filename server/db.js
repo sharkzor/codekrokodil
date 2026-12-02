@@ -26,6 +26,19 @@ const MIGRATIONS = [
      updated_at INTEGER NOT NULL,
      PRIMARY KEY (user_id, lesson_id)
    );`,
+  // E-mail van ouder/verzorger. Bestaande accounts houden email = NULL en blijven bruikbaar tot ze koppelen.
+  `ALTER TABLE users ADD COLUMN email TEXT;
+   ALTER TABLE users ADD COLUMN email_verified_at INTEGER;
+   CREATE INDEX users_email ON users(email);
+   CREATE TABLE tokens (
+     token_hash TEXT PRIMARY KEY,
+     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+     purpose TEXT NOT NULL,
+     email TEXT NOT NULL,
+     expires_at INTEGER NOT NULL,
+     created_at INTEGER NOT NULL
+   );
+   CREATE INDEX tokens_user ON tokens(user_id, purpose);`,
 ];
 
 export function openDb(path) {

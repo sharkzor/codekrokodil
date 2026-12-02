@@ -21,4 +21,7 @@ if [ -n "$network" ]; then
   files+=(-f "$ROOT/docker-compose.npm.yml")
 fi
 
+# Geheimen (SMTP-gebruiker/-wachtwoord) staan buiten .env, zodat ze nooit door compose worden geïnterpoleerd.
+export CK_SMTP_ENV_FILE="${CK_SMTP_ENV_FILE:-$ROOT/deploy/smtp.env}"
+
 exec docker compose ${env_args[@]+"${env_args[@]}"} "${files[@]}" "$@"

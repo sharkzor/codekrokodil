@@ -5,6 +5,7 @@ import { randomBytes, createHash, scrypt, timingSafeEqual } from 'node:crypto';
 import { join, extname, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
+import { mailConfig, createMailer, mails, normalizeEmail, maskEmail } from './mail.js';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -41,6 +42,11 @@ const MAX_CODE = 20000;
 const SESSION_MS = 30 * 24 * 3600 * 1000;
 const SHARED_IDLE_MS = 2 * 3600 * 1000;
 const COOKIE = 'ck_sid';
+const HOUR = 3600 * 1000;
+const TOKEN_TTL = { verify: 24 * HOUR, link: 24 * HOUR, reset: HOUR };
+const TOKEN_ROUTE = { verify: 'bevestigen', link: 'koppelen', reset: 'herstel' };
+const MAIL_DOWN = 'We kunnen nu geen e-mail versturen. Probeer het later opnieuw.';
+const MAIL_SENT = { ok: true };
 
 const scryptAsync = (pw, salt) =>
   new Promise((res, rej) => scrypt(pw, salt, 64, { N: 16384, r: 8, p: 1 }, (e, k) => (e ? rej(e) : res(k))));
@@ -79,16 +85,36 @@ export function createApp(options = {}) {
     trustProxy: options.trustProxy ?? process.env.CK_TRUST_PROXY === 'true',
     log: options.log ?? (() => {}),
   };
+  const mailCfg = mailConfig(options.env ?? process.env);
+  cfg.publicUrl = options.publicUrl ?? mailCfg.publicUrl;
+  cfg.mailer = options.mailer ?? createMailer(mailCfg);
+  const mailReady = !!(cfg.mailer && cfg.publicUrl);
   const db = openDb(cfg.dbPath);
   const q = {
     userByAlias: db.prepare('SELECT * FROM users WHERE alias = ?'),
-    insertUser: db.prepare('INSERT INTO users (alias, password_hash, created_at) VALUES (?, ?, ?)'),
+    insertPending: db.prepare("INSERT INTO users (alias, password_hash, email, created_at) VALUES (?, 'unset', ?, ?)"),
+    insertToken: db.prepare('INSERT INTO tokens (token_hash, user_id, purpose, email, expires_at, created_at) VALUES (?,?,?,?,?,?)'),
+    deleteTokens: db.prepare('DELETE FROM tokens WHERE user_id = ? AND purpose = ?'),
+    deleteUserTokens: db.prepare('DELETE FROM tokens WHERE user_id = ?'),
+    consumeToken: db.prepare('DELETE FROM tokens WHERE token_hash = ? AND purpose = ? AND expires_at > ? RETURNING user_id, email'),
+    purgeTokens: db.prepare('DELETE FROM tokens WHERE expires_at < ?'),
+    // Een niet-bevestigd account heeft nooit data of sessies; het verdwijnt zodra geen enkele link meer geldig is.
+    purgePending: db.prepare(
+      `DELETE FROM users WHERE email IS NOT NULL AND email_verified_at IS NULL
+       AND NOT EXISTS (SELECT 1 FROM tokens t WHERE t.user_id = users.id AND t.expires_at > ?)`,
+    ),
+    userById: db.prepare('SELECT * FROM users WHERE id = ?'),
+    verifyUser: db.prepare('UPDATE users SET password_hash = ?, email_verified_at = ? WHERE id = ?'),
+    resetUser: db.prepare('UPDATE users SET password_hash = ? WHERE id = ?'),
+    linkEmail: db.prepare('UPDATE users SET email = ?, email_verified_at = ? WHERE id = ?'),
+    deleteAllSessions: db.prepare('DELETE FROM sessions WHERE user_id = ?'),
     insertSession: db.prepare(
       'INSERT INTO sessions (token_hash, user_id, shared_device, created_at, last_seen, expires_at) VALUES (?,?,?,?,?,?)',
     ),
     session: db.prepare(
-      `SELECT s.token_hash, s.shared_device, s.last_seen, s.expires_at, u.id AS user_id, u.alias, u.last_lesson
-       FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`,
+      `SELECT s.token_hash, s.shared_device, s.last_seen, s.expires_at, u.id AS user_id, u.alias, u.last_lesson, u.email, u.email_verified_at
+       FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ? AND (u.email IS NULL OR u.email_verified_at IS NOT NULL)`,
     ),
     touchSession: db.prepare('UPDATE sessions SET last_seen = ? WHERE token_hash = ?'),
     deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
@@ -122,6 +148,47 @@ export function createApp(options = {}) {
     failures.set(k, f);
     if (failures.size > 5000) failures.clear();
   }
+
+  // Glijdend venster per sleutel, voor mails en bevestigingen. Werkt in het geheugen; een herstart reset de tellers.
+  const hits = new Map();
+  function allow(key, limit, windowMs) {
+    const now = Date.now();
+    const recent = (hits.get(key) ?? []).filter((t) => now - t < windowMs);
+    if (recent.length >= limit) {
+      hits.set(key, recent);
+      return false;
+    }
+    recent.push(now);
+    hits.set(key, recent);
+    if (hits.size > 10_000) hits.clear();
+    return true;
+  }
+  function gateIp(req, scope, limit, windowMs) {
+    if (!allow(`${scope}|${clientIp(req)}`, limit, windowMs)) throw new HttpError(429, 'Te vaak geprobeerd. Wacht even en probeer het later opnieuw.');
+  }
+  // Per ontvanger en per account: bij overschrijding gebeurt er stil niets, zodat de reactie niets verklapt.
+  const mayMail = (email, alias) => allow(`mail|${email}`, 3, HOUR) && allow(`mail|${alias.toLowerCase()}`, 3, HOUR);
+
+  function requireMail() {
+    if (!mailReady) throw new HttpError(503, MAIL_DOWN);
+  }
+
+  /** Maakt een eenmalige token (alleen de hash wordt bewaard) en mailt de link naar de vaste publieke URL. */
+  async function sendTokenMail(user, purpose, email) {
+    const token = randomBytes(32).toString('base64url');
+    const now = Date.now();
+    q.deleteTokens.run(user.id, purpose);
+    q.insertToken.run(sha(token), user.id, purpose, email, now + TOKEN_TTL[purpose], now);
+    const url = `${cfg.publicUrl}/#/${TOKEN_ROUTE[purpose]}/${token}`;
+    try {
+      await cfg.mailer.send({ to: email, ...mails[purpose]({ alias: user.alias, url }) });
+    } catch (err) {
+      q.deleteTokens.run(user.id, purpose);
+      cfg.log('mail versturen mislukt', err?.code ?? err?.responseCode ?? 'onbekend');
+      throw new HttpError(503, MAIL_DOWN);
+    }
+  }
+  const sendInBackground = (user, purpose, email) => sendTokenMail(user, purpose, email).catch(() => {});
 
   const clientIp = (req) => {
     if (cfg.trustProxy) {
@@ -208,12 +275,6 @@ export function createApp(options = {}) {
     }
   }
 
-  function validateCredentials(alias, password) {
-    if (typeof alias !== 'string' || !ALIAS_RE.test(alias)) {
-      throw new HttpError(400, 'Kies een bijnaam van 3 tot 20 tekens: letters, cijfers, - of _ (geen spaties).');
-    }
-    validatePassword(password);
-  }
   function validatePassword(password) {
     if (typeof password !== 'string' || password.length < 6 || password.length > 200) {
       throw new HttpError(400, 'Kies een wachtwoord van minstens 6 tekens.');
@@ -244,22 +305,116 @@ export function createApp(options = {}) {
     return ctx.session;
   }
 
-  const userOut = (alias, shared) => ({ alias, sharedDevice: !!shared });
+  const userOut = (row, shared) => ({
+    alias: row.alias,
+    sharedDevice: !!shared,
+    email: row.email && row.email_verified_at ? maskEmail(row.email) : null,
+    needsEmail: !row.email_verified_at,
+  });
+
+  function purgeExpired() {
+    const now = Date.now();
+    q.purgeTokens.run(now);
+    q.purgePending.run(now);
+  }
 
   const api = {
-    async 'POST /api/register'(req, res) {
-      const { alias, password, shared } = await readJson(req);
-      validateCredentials(alias, password);
-      if (q.userByAlias.get(alias)) throw new HttpError(409, 'Deze bijnaam bestaat al. Kies een andere.');
-      const hash = await hashPassword(password);
-      let id;
+    async 'POST /api/register'(req) {
+      const { alias, email: rawEmail } = await readJson(req);
+      if (typeof alias !== 'string' || !ALIAS_RE.test(alias)) {
+        throw new HttpError(400, 'Kies een bijnaam van 3 tot 20 tekens: letters, cijfers, - of _ (geen spaties).');
+      }
+      const email = normalizeEmail(rawEmail);
+      if (!email) throw new HttpError(400, 'Vul een geldig e-mailadres van een ouder of verzorger in.');
+      requireMail();
+      gateIp(req, 'register', 10, HOUR);
+      purgeExpired();
+      const existing = q.userByAlias.get(alias);
+      if (existing) {
+        // Zelfde bijnaam en adres, nog niet bevestigd: dit is een nieuwe aanvraag van dezelfde bevestigingsmail.
+        if (existing.email !== email || existing.email_verified_at) throw new HttpError(409, 'Deze bijnaam bestaat al. Kies een andere.');
+        if (mayMail(email, alias)) await sendTokenMail(existing, 'verify', email);
+        return MAIL_SENT;
+      }
+      if (!mayMail(email, alias)) return MAIL_SENT;
+      let user;
       try {
-        id = Number(q.insertUser.run(alias, hash, Date.now()).lastInsertRowid);
+        const id = Number(q.insertPending.run(alias, email, Date.now()).lastInsertRowid);
+        user = { id, alias };
       } catch {
         throw new HttpError(409, 'Deze bijnaam bestaat al. Kies een andere.');
       }
-      res.setHeader('Set-Cookie', startSession(id, shared !== false));
-      return { user: userOut(alias, shared !== false), progress: {}, lastLesson: null };
+      try {
+        await sendTokenMail(user, 'verify', email);
+      } catch (err) {
+        q.deleteUser.run(user.id);
+        throw err;
+      }
+      return MAIL_SENT;
+    },
+    async 'POST /api/resend'(req) {
+      const { alias, email: rawEmail } = await readJson(req);
+      const email = normalizeEmail(rawEmail);
+      if (typeof alias !== 'string' || alias.length > 40 || !email) throw new HttpError(400, 'Vul je bijnaam en het e-mailadres in.');
+      requireMail();
+      gateIp(req, 'resend', 10, HOUR);
+      const user = q.userByAlias.get(alias);
+      if (user && user.email === email && !user.email_verified_at && mayMail(email, user.alias)) sendInBackground(user, 'verify', email);
+      return MAIL_SENT;
+    },
+    async 'POST /api/forgot'(req) {
+      const { alias, email: rawEmail } = await readJson(req);
+      const email = normalizeEmail(rawEmail);
+      if (typeof alias !== 'string' || alias.length > 40 || !email) throw new HttpError(400, 'Vul je bijnaam en het e-mailadres van de ouder in.');
+      requireMail();
+      gateIp(req, 'forgot', 10, HOUR);
+      const user = q.userByAlias.get(alias);
+      if (user && user.email === email && user.email_verified_at && mayMail(email, user.alias)) sendInBackground(user, 'reset', email);
+      return MAIL_SENT;
+    },
+    async 'POST /api/confirm'(req) {
+      const { purpose, token, password } = await readJson(req);
+      if (!TOKEN_TTL[purpose] || typeof token !== 'string' || token.length > 100) throw new HttpError(400, 'Deze link werkt niet.');
+      gateIp(req, 'confirm', 30, 15 * 60_000);
+      if (purpose !== 'link') validatePassword(password);
+      const bad = new HttpError(400, 'Deze link werkt niet (meer). Vraag een nieuwe aan.');
+      const row = q.consumeToken.get(sha(token), purpose, Date.now());
+      if (!row) throw bad;
+      const user = q.userById.get(row.user_id);
+      if (!user) throw bad;
+      const now = Date.now();
+      if (purpose === 'verify') {
+        if (user.email !== row.email || user.email_verified_at) throw bad;
+        q.verifyUser.run(await hashPassword(password), now, user.id);
+      } else if (purpose === 'reset') {
+        if (user.email !== row.email || !user.email_verified_at) throw bad;
+        q.resetUser.run(await hashPassword(password), user.id);
+        q.deleteAllSessions.run(user.id);
+        q.deleteUserTokens.run(user.id);
+        for (const k of failures.keys()) if (k.startsWith(`${user.alias.toLowerCase()}|`)) failures.delete(k);
+      } else {
+        if (user.email_verified_at) throw bad;
+        q.linkEmail.run(row.email, now, user.id);
+      }
+      return { ok: true, purpose };
+    },
+    async 'POST /api/email'(req, res, ctx) {
+      const s = requireSession(ctx);
+      const { email: rawEmail, password } = await readJson(req);
+      const email = normalizeEmail(rawEmail);
+      if (!email) throw new HttpError(400, 'Vul een geldig e-mailadres van een ouder of verzorger in.');
+      const user = q.userById.get(s.user_id);
+      if (user.email_verified_at) throw new HttpError(409, 'Er is al een e-mailadres gekoppeld.');
+      requireMail();
+      const ip = clientIp(req);
+      checkThrottle(user.alias, ip);
+      if (typeof password !== 'string' || !(await verifyPassword(password, user.password_hash))) {
+        recordFailure(user.alias, ip);
+        throw new HttpError(401, 'Je wachtwoord klopt niet.');
+      }
+      gateIp(req, 'link', 10, HOUR);
+      if (mayMail(email, user.alias)) await sendTokenMail(user, 'link', email);
+      return MAIL_SENT;
     },
     async 'POST /api/login'(req, res) {
       const { alias, password, shared } = await readJson(req);
@@ -269,14 +424,16 @@ export function createApp(options = {}) {
       const ip = clientIp(req);
       checkThrottle(alias, ip);
       const user = q.userByAlias.get(alias);
-      const ok = await verifyPassword(password, user ? user.password_hash : DUMMY_HASH);
-      if (!user || !ok) {
+      // Een nog niet bevestigd account heeft geen bruikbaar wachtwoord en komt er nooit in.
+      const usable = !!user && (user.email === null || !!user.email_verified_at) && user.password_hash.startsWith('scrypt$');
+      const ok = await verifyPassword(password, usable ? user.password_hash : DUMMY_HASH);
+      if (!usable || !ok) {
         recordFailure(alias, ip);
         throw new HttpError(401, 'Bijnaam of wachtwoord klopt niet.');
       }
       failures.delete(failKey(alias, ip));
       res.setHeader('Set-Cookie', startSession(user.id, shared !== false));
-      return { user: userOut(user.alias, shared !== false), ...snapshot(user.id, user.last_lesson) };
+      return { user: userOut(user, shared !== false), ...snapshot(user.id, user.last_lesson) };
     },
     'POST /api/logout'(req, res) {
       const token = parseCookies(req)[COOKIE];
@@ -287,7 +444,7 @@ export function createApp(options = {}) {
     'GET /api/me'(req, res, ctx) {
       const s = ctx.session;
       if (!s) return { user: null };
-      return { user: userOut(s.alias, s.shared_device), ...snapshot(s.user_id, s.last_lesson) };
+      return { user: userOut(s, s.shared_device), ...snapshot(s.user_id, s.last_lesson) };
     },
     async 'PUT /api/last'(req, res, ctx) {
       const s = requireSession(ctx);
@@ -423,11 +580,14 @@ export function createApp(options = {}) {
   }
 
   const server = createServer(handler);
-  const purge = setInterval(() => q.purgeSessions.run(Date.now()), 3600_000);
+  const purge = setInterval(() => {
+    q.purgeSessions.run(Date.now());
+    purgeExpired();
+  }, 3600_000);
   purge.unref();
   server.on('close', () => {
     clearInterval(purge);
     db.close();
   });
-  return { server, db };
+  return { server, db, mailReady };
 }
